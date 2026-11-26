@@ -1,0 +1,28 @@
+[project]
+name = "drl-btc-trading"
+version = "0.1.0"
+description = "Deep Reinforcement Learning agents (DQN, Double DQN, PER, PPO) trained to trade BTC/USDT hourly data with Gym Trading Env."
+readme = "README.md"
+authors = [
+    { name = "DavMaimoni", email = "david.meimoun27@gmail.com" }
+]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "certifi==2025.10.5",
+    "gym-trading-env==0.3.5",
+    "gymnasium==1.2.1",
+    "matplotlib==3.10.7",
+    "numpy==2.2.6",
+    "pandas==2.3.3",
+    "pyecharts==2.0.9",
+    "torch>=2.15.0",
+]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.4.0",
+    "nbconvert>=7.17.2",
+]
