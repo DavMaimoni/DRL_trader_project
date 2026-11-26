@@ -1,0 +1,7 @@
+agent,period,portfolio_return,market_return,excess_return,position_changes
+random,validation,-0.07254000000000001,-0.0158,-0.05674,579.1
+random,evaluation,0.017060000000000006,0.2112,-0.19414,600.4
+buy & hold,validation,-0.0159,-0.0158,-9.99999999999994e-05,1.0
+buy & hold,evaluation,0.2111,0.2112,-0.00010000000000000564,0.8
+DQN baseline,validation,0.23090000000000002,-0.0158,0.2467,240.0
+DQN baseline,evaluation,0.23262999999999998,0.2112,0.02143000000000001,307.9
