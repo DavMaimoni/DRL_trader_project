@@ -40,3 +40,28 @@ def observation_stats(df_fit, n_dynamic=N_DYNAMIC_FEATURES):
     std = np.concatenate([df_fit[cols].std().to_numpy(), np.ones(n_dynamic)]).astype(np.float32)
     std[std < 1e-8] = 1.0
     return mean, std
+
+
+class MultiSegmentEnv:
+    """Training environment over several separate segments of data (e.g. before and after a validation
+    block). At each reset, one segment is drawn at random, with a probability proportional to its number
+    of possible episode starts, so that no episode ever spans the gap between two segments."""
+
+    def __init__(self, frames, positions=POSITIONS, episode_length=EPISODE_LENGTH):
+        self.envs = [make_env(f, positions, max_episode_duration=episode_length, verbose=0) for f in frames]
+        starts = np.array([max(len(f) - episode_length, 1) for f in frames], dtype=float)
+        self.weights = starts / starts.sum()
+        self.current = self.envs[0]
+        self.observation_space = self.envs[0].observation_space
+        self.action_space = self.envs[0].action_space
+
+    def reset(self, **kwargs):
+        self.current = self.envs[np.random.choice(len(self.envs), p=self.weights)]
+        return self.current.reset(**kwargs)
+
+    def step(self, action):
+        return self.current.step(action)
+
+    @property
+    def unwrapped(self):
+        return self.current.unwrapped

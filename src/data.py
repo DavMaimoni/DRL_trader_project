@@ -77,14 +77,35 @@ def add_features(df):
     return df.replace([np.inf, -np.inf], np.nan).dropna()
 
 
-def load_data(data_folder="data", verbose=True):
-    """Load the cached Binance candles (or download them), validate them and add the features."""
+TREND_FEATURES = ["feature_ret_24h", "feature_ret_72h", "feature_ret_168h", "feature_vol_24h", "feature_ma_gap_168h"]
+
+
+def add_trend_features(df):
+    """Extra causal features describing the recent trend and volatility (past candles only).
+    Must be applied to the raw candles (before add_features drops the warm-up rows): the 7-day
+    warm-up downloaded before the training period covers the longest window (168 h)."""
+    df = df.copy()
+    close = df["close"]
+    hourly = close.pct_change()
+    df["feature_ret_24h"] = close.pct_change(24)                        # 1-day trend
+    df["feature_ret_72h"] = close.pct_change(72)                        # 3-day trend
+    df["feature_ret_168h"] = close.pct_change(168)                      # 7-day trend
+    df["feature_vol_24h"] = hourly.rolling(24).std()                    # 1-day volatility
+    df["feature_ma_gap_168h"] = close / close.rolling(168).mean() - 1   # distance to the 7-day average
+    return df
+
+
+def load_data(data_folder="data", verbose=True, trend_features=False):
+    """Load the cached Binance candles (or download them), validate them and add the features
+    (the course's 5 features, plus TREND_FEATURES if trend_features=True)."""
     data_folder = Path(data_folder)
     data_folder.mkdir(parents=True, exist_ok=True)
     data_path = data_folder / f"binance-BTCUSDT-1h-{DOWNLOAD_START:%Y%m%d}-{EVAL_END:%Y%m%d}.pkl"
     df = pd.read_pickle(data_path) if data_path.exists() else _download(DOWNLOAD_START, EVAL_END)
     validate_hourly(df, DOWNLOAD_START, EVAL_END, "Downloaded data", verbose)
     df.to_pickle(data_path)
+    if trend_features:
+        df = add_trend_features(df)
     return add_features(df)
 
 
@@ -102,3 +123,22 @@ def split_periods(df, verbose=True):
 
 def market_return(frame):
     return frame["close"].iloc[-1] / frame["close"].iloc[0] - 1
+
+
+def split_with_val_block(df, val_start, val_end, embargo_hours=168, verbose=True):
+    """Alternative split: the validation month is a block INSIDE the training year, so that the agent
+    also trains on the most recent months. Training data = everything before the block, plus everything
+    after it (minus an embargo, so that no feature window reaches back into the validation block).
+    Returns {"fit_parts": [before, after], "fit": both concatenated (for statistics only), "val", "eval"}."""
+    val_start, val_end = pd.Timestamp(val_start, tz="UTC"), pd.Timestamp(val_end, tz="UTC")
+    df_train = df.loc[(df.index >= TRAIN_START) & (df.index < EVAL_START)].copy()
+    df_eval = df.loc[(df.index >= EVAL_START) & (df.index < EVAL_END)].copy()
+    validate_hourly(df_train, TRAIN_START, EVAL_START, "Training", verbose)
+    validate_hourly(df_eval, EVAL_START, EVAL_END, "Evaluation", verbose)
+    embargo_end = val_end + pd.Timedelta(hours=embargo_hours)
+    before = df_train.loc[df_train.index < val_start].copy()
+    val = df_train.loc[(df_train.index >= val_start) & (df_train.index < val_end)].copy()
+    after = df_train.loc[df_train.index >= embargo_end].copy()
+    assert before.index.max() < val.index.min() and val.index.max() < after.index.min()
+    assert after.index.max() < df_eval.index.min()
+    return {"fit_parts": [before, after], "fit": pd.concat([before, after]), "val": val, "eval": df_eval}

@@ -196,3 +196,178 @@ class ConstantAgent:
 
     def choose_action_eval(self, state):
         return self.action_index
+
+
+class ThresholdAgent:
+    """Confidence threshold on top of a trained Q-agent (no retraining):
+    leave the default action (e.g. cash) only if the best action's Q-value beats it by more than `delta`."""
+
+    def __init__(self, agent, delta, default_action):
+        self.agent, self.delta, self.default_action = agent, delta, default_action
+        self.name = f"{getattr(agent, 'name', 'agent')} + threshold {delta:g}"
+
+    def choose_action_eval(self, state):
+        q = self.agent.q_values(np.asarray(state, dtype=np.float32)[None, :])[0]
+        best = int(np.argmax(q))
+        return best if q[best] - q[self.default_action] > self.delta else self.default_action
+
+
+class ActorCriticNetwork(nn.Module):
+    """Actor-critic network of TD6: shared Tanh layers, an actor head (action logits) and a critic head V(s)."""
+
+    def __init__(self, state_size, n_actions, hidden_size=128):
+        super().__init__()
+        self.shared = nn.Sequential(
+            nn.Linear(state_size, hidden_size), nn.Tanh(),
+            nn.Linear(hidden_size, hidden_size), nn.Tanh(),
+        )
+        self.actor = nn.Linear(hidden_size, n_actions)
+        self.critic = nn.Linear(hidden_size, 1)
+
+    def forward(self, x):
+        features = self.shared(x)
+        return self.actor(features), self.critic(features).squeeze(-1)   # logits (B, A), value (B,)
+
+
+class PPOAgent:
+    """PPO with clipped surrogate objective, GAE and entropy bonus (TD6), adapted to trading:
+    same observation normalisation as the DQN agents, and choose_action_eval = most probable action."""
+
+    name = "PPO"
+
+    def __init__(self, state_size, n_actions, obs_mean, obs_std,
+                 lr=3e-4, gamma=0.99, gae_lambda=0.95, entropy_beta=0.005, clip_epsilon=0.2,
+                 ppo_epochs=10, batch_size=64, value_coef=0.5, max_grad_norm=0.5,
+                 hidden_size=128, rollout_length=2048, device=DEVICE):
+        self.state_size, self.n_actions = state_size, n_actions
+        self.gamma, self.gae_lambda = gamma, gae_lambda
+        self.entropy_beta, self.clip_epsilon = entropy_beta, clip_epsilon
+        self.ppo_epochs, self.batch_size = ppo_epochs, batch_size
+        self.value_coef, self.max_grad_norm = value_coef, max_grad_norm
+        self.rollout_length = rollout_length
+        self.device = device
+
+        self.obs_mean = np.asarray(obs_mean, dtype=np.float32)
+        self.obs_std = np.asarray(obs_std, dtype=np.float32)
+
+        self.network = ActorCriticNetwork(state_size, n_actions, hidden_size).to(device)
+        self.optimizer = optim.Adam(self.network.parameters(), lr=lr)
+        self.n_updates = 0
+        self.reset_memory()
+
+    # ---------- helpers ----------
+    def preprocess(self, state):
+        return (np.asarray(state, dtype=np.float32) - self.obs_mean) / self.obs_std
+
+    def _tensor(self, state):
+        return torch.as_tensor(self.preprocess(state), device=self.device).unsqueeze(0)
+
+    def reset_memory(self):
+        self.states, self.actions, self.rewards = [], [], []
+        self.values, self.dones, self.log_probs = [], [], []
+
+    # ---------- acting ----------
+    def act(self, state):
+        """Sample an action from the current policy. Returns (action, value, log_prob)."""
+        with torch.no_grad():
+            logits, value = self.network(self._tensor(state))
+        dist = torch.distributions.Categorical(logits=logits)
+        action = dist.sample()
+        return int(action.item()), float(value.item()), float(dist.log_prob(action).item())
+
+    def value(self, state):
+        with torch.no_grad():
+            return float(self.network(self._tensor(state))[1].item())
+
+    def choose_action_eval(self, state):
+        # Most probable action (deterministic), called by the course's evaluate_agent
+        with torch.no_grad():
+            logits, _ = self.network(self._tensor(state))
+        return int(torch.argmax(logits, dim=1).item())
+
+    def action_probs(self, states):
+        """Policy probabilities of raw observations (n, state_size) -> (n, n_actions), for diagnostics."""
+        x = torch.as_tensor(self.preprocess(states), device=self.device)
+        with torch.no_grad():
+            return torch.softmax(self.network(x)[0], dim=-1).cpu().numpy()
+
+    # ---------- learning ----------
+    def store(self, state, action, reward, value, done, log_prob):
+        """`done` marks an episode boundary (bankruptcy or end of window); for a time-limit end,
+        the training loop has already added gamma * V(s') to the reward, as in TD6."""
+        self.states.append(self.preprocess(state))
+        self.actions.append(action)
+        self.rewards.append(reward)
+        self.values.append(value)
+        self.dones.append(float(done))
+        self.log_probs.append(log_prob)
+
+    def compute_gae(self, next_value):
+        rewards = np.asarray(self.rewards, dtype=np.float32)
+        values = np.asarray(self.values + [next_value], dtype=np.float32)
+        dones = np.asarray(self.dones, dtype=np.float32)
+        advantages = np.zeros(len(rewards), dtype=np.float32)
+        gae = 0.0
+        for t in reversed(range(len(rewards))):
+            delta = rewards[t] + self.gamma * values[t + 1] * (1.0 - dones[t]) - values[t]
+            gae = delta + self.gamma * self.gae_lambda * (1.0 - dones[t]) * gae
+            advantages[t] = gae
+        returns = advantages + values[:-1]
+        return returns, advantages
+
+    def update(self, next_value):
+        if not self.states:
+            return {}
+        returns, advantages = self.compute_gae(next_value)
+        dev = self.device
+        states = torch.as_tensor(np.asarray(self.states), device=dev)
+        actions = torch.as_tensor(np.asarray(self.actions), dtype=torch.int64, device=dev)
+        old_log_probs = torch.as_tensor(np.asarray(self.log_probs, dtype=np.float32), device=dev)
+        returns = torch.as_tensor(returns, device=dev)
+        advantages = torch.as_tensor(advantages, device=dev)
+        if advantages.numel() > 1:
+            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+
+        stats = {"actor_loss": [], "critic_loss": [], "entropy": [], "approx_kl": [], "clip_frac": []}
+        n = len(states)
+        for _ in range(self.ppo_epochs):
+            indices = torch.randperm(n, device=dev)
+            for start in range(0, n, self.batch_size):
+                idx = indices[start:start + self.batch_size]
+                logits, values = self.network(states[idx])
+                dist = torch.distributions.Categorical(logits=logits)
+                log_probs = dist.log_prob(actions[idx])
+                entropy = dist.entropy().mean()
+
+                ratio = torch.exp(log_probs - old_log_probs[idx])
+                surr1 = ratio * advantages[idx]
+                surr2 = torch.clamp(ratio, 1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon) * advantages[idx]
+                actor_loss = -torch.min(surr1, surr2).mean()
+                critic_loss = F.mse_loss(values, returns[idx])
+                loss = actor_loss + self.value_coef * critic_loss - self.entropy_beta * entropy
+
+                self.optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(self.network.parameters(), self.max_grad_norm)
+                self.optimizer.step()
+
+                with torch.no_grad():
+                    stats["actor_loss"].append(actor_loss.item())
+                    stats["critic_loss"].append(critic_loss.item())
+                    stats["entropy"].append(entropy.item())
+                    stats["approx_kl"].append((old_log_probs[idx] - log_probs).mean().item())
+                    stats["clip_frac"].append(((ratio - 1.0).abs() > self.clip_epsilon).float().mean().item())
+        self.n_updates += 1
+        self.reset_memory()
+        return {k: float(np.mean(v)) for k, v in stats.items()}
+
+    # ---------- persistence ----------
+    def save_model(self, path, extra=None):
+        torch.save({"state_dict": self.network.state_dict(), "obs_mean": self.obs_mean,
+                    "obs_std": self.obs_std, "agent": self.name, "extra": extra or {}}, path)
+
+    def load_model(self, path):
+        ckpt = torch.load(path, map_location=self.device, weights_only=False)
+        self.network.load_state_dict(ckpt["state_dict"])
+        self.obs_mean, self.obs_std = ckpt["obs_mean"], ckpt["obs_std"]
+        return ckpt.get("extra", {})
