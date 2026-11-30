@@ -1,7 +1,7 @@
 [project]
 name = "drl-btc-trading"
 version = "0.1.0"
-description = "Deep Reinforcement Learning agents (DQN, Double DQN, PER, PPO) trained to trade BTC/USDT hourly data with Gym Trading Env."
+description = "Deep Reinforcement Learning agents (DQN, Double DQN, PPO, ensembles) trained to trade BTC/USDT hourly data with Gym Trading Env."
 readme = "README.md"
 authors = [
     { name = "DavMaimoni", email = "david.meimoun27@gmail.com" }
