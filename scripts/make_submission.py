@@ -1,8 +1,9 @@
 """Generate eval/evaluation_results.csv for the final agent with the course's evaluate_agent.
 
-Final agent: majority-vote ensemble of the 3 Double DQN models of experiment 02 (seeds 0, 1, 2, hard
-target update), selected on the validation month (notebook 05). Each model votes for its greedy action;
-the most frequent action wins, and ties are broken by the model with the best validation return.
+Final agent: normalised Q-mean ensemble of the 3 Double DQN models of experiment 02 (seeds 0, 1, 2)
+(hard target update), as QEnsembleAgent(mode="mean") in notebook 05. For each state, each model's
+Q-vector is standardised over the 5 actions ((q - mean) / (std + 1e-8)), the 3 vectors are averaged,
+and the action with the highest mean is taken.
 
 Usage (from the project root):  uv run python scripts/make_submission.py
 """
@@ -22,19 +23,19 @@ SEEDS = [0, 1, 2]
 CSV_PATH = Path("eval") / "evaluation_results.csv"
 
 
-class VoteEnsembleAgent:
-    """Majority vote on the members' greedy actions; members[0] (best on validation) breaks ties."""
+class QMeanEnsembleAgent:
+    """Argmax of the members' per-state standardised Q-vectors, averaged (notebook 05, mode="mean")."""
 
     def __init__(self, members):
         self.members = members
 
+    def normalised_q(self, state):
+        state = np.asarray(state, dtype=np.float32)[None, :]
+        qs = np.stack([m.q_values(state)[0] for m in self.members])          # (n_models, n_actions)
+        return (qs - qs.mean(axis=1, keepdims=True)) / (qs.std(axis=1, keepdims=True) + 1e-8)
+
     def choose_action_eval(self, state):
-        votes = [m.choose_action_eval(state) for m in self.members]
-        counts = np.bincount(votes, minlength=len(POSITIONS))
-        winners = np.flatnonzero(counts == counts.max())
-        for v in votes:
-            if v in winners:
-                return int(v)
+        return int(np.argmax(self.normalised_q(state).mean(axis=0)))
 
 
 def main():
@@ -42,18 +43,16 @@ def main():
     obs_mean, obs_std = observation_stats(splits["fit"])
     env_fit, env_val, env_eval = make_envs(splits)
 
-    ranked = []
+    members = []
     for seed in SEEDS:
         agent = DoubleDQNAgent(env_fit.observation_space.shape[0], len(POSITIONS), obs_mean, obs_std)
         agent.load_model(f"models/exp02/double_dqn_seed{seed}.pt")
-        ranked.append((run_greedy_episode(agent, env_val)["portfolio_return"], seed, agent))
-    ranked.sort(key=lambda r: -r[0])
-    for val, seed, _ in ranked:
-        print(f"Double DQN seed {seed}: validation return {val:+.2%}")
-    print(f"Tie-breaker: seed {ranked[0][1]}")
+        print(f"Double DQN seed {seed}: validation return "
+              f"{run_greedy_episode(agent, env_val)['portfolio_return']:+.2%}")
+        members.append(agent)
 
-    ensemble = VoteEnsembleAgent([agent for _, _, agent in ranked])
-    print(f"Vote ensemble: validation return {run_greedy_episode(ensemble, env_val)['portfolio_return']:+.2%} "
+    ensemble = QMeanEnsembleAgent(members)
+    print(f"Q-mean ensemble: validation return {run_greedy_episode(ensemble, env_val)['portfolio_return']:+.2%} "
           f"(buy & hold {market_return(splits['val']):+.2%})")
 
     set_seed(0)
